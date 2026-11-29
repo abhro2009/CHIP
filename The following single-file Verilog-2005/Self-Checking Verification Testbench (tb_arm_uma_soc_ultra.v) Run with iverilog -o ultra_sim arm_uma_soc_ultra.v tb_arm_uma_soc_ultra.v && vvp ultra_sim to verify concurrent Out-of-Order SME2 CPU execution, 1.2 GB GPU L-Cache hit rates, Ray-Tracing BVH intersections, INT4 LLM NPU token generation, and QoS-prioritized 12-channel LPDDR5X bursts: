@@ -1,0 +1,86 @@
+`timescale 1ns / 1ps
+
+module tb_arm_uma_soc_ultra;
+    reg clk_sys = 0;
+    reg clk_wck = 0;
+    reg rst_n   = 0;
+
+    always #0.5 clk_sys = ~clk_sys; // 1 GHz simulation reference
+    always #0.1 clk_wck = ~clk_wck; // 5 GHz LPDDR5X WCK (10000 MT/s DDR = 240 GB/s)
+
+    wire  [11:0] lpddr5x_ck_p, lpddr5x_ck_n, lpddr5x_dq_oe;
+    wire  [23:0] lpddr5x_wck_p, lpddr5x_wck_n, lpddr5x_cs_n;
+    wire  [83:0] lpddr5x_ca;
+    wire [191:0] lpddr5x_dq_out;
+    wire  [63:0] tb0_tx, tb1_tx, cpu_pc, cpu_insts, npu_macs;
+    wire  [31:0] gpu_flops, gpu_rt_hits, gpu_lcache_hits, npu_tokens, slc_hits, dram_bursts;
+    wire   [7:0] pmu_vdd;
+    wire         tb0_vsync, tb0_hsync, tb1_vsync, tb1_hsync;
+
+    arm_uma_soc_ultra_top dut (
+        .clk_cpu_super    (clk_sys),
+        .clk_cpu_med      (clk_sys),
+        .clk_cpu_eff      (clk_sys),
+        .clk_dsu_noc      (clk_sys),
+        .clk_gpu          (clk_sys),
+        .clk_npu          (clk_sys),
+        .clk_tb           (clk_sys),
+        .clk_lpddr5x_4800 (clk_wck),
+        .rst_n            (rst_n),
+        .gpu_dispatch_en  (1'b1),
+        .gpu_raytracing_en(1'b1),
+        .npu_llm_en       (1'b1),
+        .npu_quant_mode   (2'd0),       // INT4 LLM Quantization Mode (Max TOPS)
+        .tb0_4k_en        (1'b1),
+        .tb1_4k_en        (1'b1),
+        .die_temp_celsius (8'd68),      // 68C Operating Temperature
+        .lpddr5x_ck_p     (lpddr5x_ck_p),
+        .lpddr5x_ck_n     (lpddr5x_ck_n),
+        .lpddr5x_wck_p    (lpddr5x_wck_p),
+        .lpddr5x_wck_n    (lpddr5x_wck_n),
+        .lpddr5x_ca       (lpddr5x_ca),
+        .lpddr5x_cs_n     (lpddr5x_cs_n),
+        .lpddr5x_dq_out   (lpddr5x_dq_out),
+        .lpddr5x_dq_in    (192'hCAFE_BABE_DEAD_BEEF_1234_5678),
+        .lpddr5x_dq_oe    (lpddr5x_dq_oe),
+        .tb0_tx_lanes     (tb0_tx),
+        .tb0_rx_lanes     (64'h1122_3344_5566_7788),
+        .tb0_dp_vsync     (tb0_vsync),
+        .tb0_dp_hsync     (tb0_hsync),
+        .tb1_tx_lanes     (tb1_tx),
+        .tb1_rx_lanes     (64'h8877_6655_4433_2211),
+        .tb1_dp_vsync     (tb1_vsync),
+        .tb1_dp_hsync     (tb1_hsync),
+        .cpu_core0_pc     (cpu_pc),
+        .cpu_retired_insts(cpu_insts),
+        .gpu_total_flops  (gpu_flops),
+        .gpu_rt_hits      (gpu_rt_hits),
+        .gpu_lcache_hits  (gpu_lcache_hits),
+        .npu_total_macs   (npu_macs),
+        .npu_kv_tokens    (npu_tokens),
+        .slc_hits         (slc_hits),
+        .lpddr5x_bursts   (dram_bursts),
+        .pmu_vdd_mv_div10 (pmu_vdd)
+    );
+
+    initial begin
+        #10 rst_n = 1;
+        #250;
+        $display("==================================================================");
+        $display("ARMv9 ULTRA-MAX UMA SoC TELEMETRY REPORT");
+        $display("------------------------------------------------------------------");
+        $display("CPU Super Core 0 PC        : 0x%016h", cpu_pc);
+        $display("12-Core CPU Retired Insts  : %0d", cpu_insts);
+        $display("16-Core GPU Vector FLOPs   : %0d", gpu_flops);
+        $display("16-Core GPU Ray-Box Hits   : %0d", gpu_rt_hits);
+        $display("1.2 GB GPU L-Cache Hits    : %0d", gpu_lcache_hits);
+        $display("6-Core NPU INT4 LLM MACs   : %0d", npu_macs);
+        $display("NPU 128MB KV-Cache Tokens  : %0d", npu_tokens);
+        $display("64 MB System SLC Hits      : %0d", slc_hits);
+        $display("12-Ch LPDDR5X Bursts       : %0d", dram_bursts);
+        $display("TB0 / TB1 4K DSC TX Lanes  : 0x%016h / 0x%016h", tb0_tx, tb1_tx);
+        $display("PMU Core Supply Voltage    : %0d mV", pmu_vdd * 10);
+        $display("==================================================================");
+        $finish;
+    end
+endmodule
