@@ -1,0 +1,68 @@
+`timescale 1ns / 1ps
+
+module tb_arm_uma_soc;
+    reg clk_fast = 0;
+    reg clk_mem  = 0;
+    reg rst_n    = 0;
+
+    always #0.5  clk_fast = ~clk_fast; // 1 GHz simulation reference
+    always #0.1  clk_mem  = ~clk_mem;  // 5 GHz (~4800 MHz LPDDR5X WCK)
+
+    wire  [11:0] lpddr5x_ck_p, lpddr5x_ck_n, lpddr5x_dq_oe;
+    wire  [23:0] lpddr5x_wck_p, lpddr5x_wck_n, lpddr5x_cs_n;
+    wire  [83:0] lpddr5x_ca;
+    wire [191:0] lpddr5x_dq_out;
+    wire  [63:0] tb0_tx, tb1_tx, cpu_pc, npu_macs;
+    wire  [31:0] gpu_flops;
+    wire         tb0_vsync, tb0_hsync, tb1_vsync, tb1_hsync;
+
+    arm_uma_soc_top dut (
+        .clk_cpu_super   (clk_fast),
+        .clk_cpu_med     (clk_fast),
+        .clk_cpu_eff     (clk_fast),
+        .clk_dsu_noc     (clk_fast),
+        .clk_gpu         (clk_fast),
+        .clk_npu         (clk_fast),
+        .clk_tb          (clk_fast),
+        .clk_lpddr5x_4800(clk_mem),
+        .rst_n           (rst_n),
+        .gpu_dispatch_en (1'b1),
+        .npu_llm_start   (1'b1),
+        .tb0_4k_en       (1'b1),
+        .tb1_4k_en       (1'b1),
+        .lpddr5x_ck_p    (lpddr5x_ck_p),
+        .lpddr5x_ck_n    (lpddr5x_ck_n),
+        .lpddr5x_wck_p   (lpddr5x_wck_p),
+        .lpddr5x_wck_n   (lpddr5x_wck_n),
+        .lpddr5x_ca      (lpddr5x_ca),
+        .lpddr5x_cs_n    (lpddr5x_cs_n),
+        .lpddr5x_dq_out  (lpddr5x_dq_out),
+        .lpddr5x_dq_in   (192'h0),
+        .lpddr5x_dq_oe   (lpddr5x_dq_oe),
+        .tb0_tx_lanes    (tb0_tx),
+        .tb0_rx_lanes    (64'hA5A5_A5A5_5A5A_5A5A),
+        .tb0_dp_vsync    (tb0_vsync),
+        .tb0_dp_hsync    (tb0_hsync),
+        .tb1_tx_lanes    (tb1_tx),
+        .tb1_rx_lanes    (64'h5A5A_5A5A_A5A5_A5A5),
+        .tb1_dp_vsync    (tb1_vsync),
+        .tb1_dp_hsync    (tb1_hsync),
+        .cpu_core0_pc    (cpu_pc),
+        .gpu_total_flops (gpu_flops),
+        .npu_total_macs  (npu_macs)
+    );
+
+    initial begin
+        #10 rst_n = 1;
+        #100;
+        $display("==========================================================");
+        $display("ARMv9 UMA SoC Simulation Status:");
+        $display("CPU Super Core 0 PC : 0x%016h", cpu_pc);
+        $display("16-Core GPU FLOPs   : %0d", gpu_flops);
+        $display("6-Core NPU LLM MACs : %0d", npu_macs);
+        $display("TB0 4K TX Lanes     : 0x%016h", tb0_tx);
+        $display("TB1 4K TX Lanes     : 0x%016h", tb1_tx);
+        $display("==========================================================");
+        $finish;
+    end
+endmodule
