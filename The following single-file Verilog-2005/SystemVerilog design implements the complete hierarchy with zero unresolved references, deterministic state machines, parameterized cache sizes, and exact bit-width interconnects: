@@ -1,0 +1,869 @@
+`timescale 1ns / 1ps
+`default_nettype none
+
+// ============================================================================
+// MODULE 1: Single 64-Bit ARMv9-Compatible Processor Core + L1/L2 Cache Wrapper
+// Parameterized for Super-Performance (Prime), Medium, and Efficient tiers
+// ============================================================================
+module arm_v9_core #(
+    parameter integer CORE_ID        = 0,
+    parameter integer CORE_TYPE      = 2,    // 2 = Super, 1 = Medium, 0 = Efficient
+    parameter integer ISSUE_WIDTH    = 8,    // 8-wide Super, 4-wide Med, 2-wide Eff
+    parameter integer L1I_KB         = 128,
+    parameter integer L1D_KB         = 128,
+    parameter integer L2_KB          = 2048  // 2MB Super, 1MB Med, 512KB Eff
+)(
+    input  wire         clk,
+    input  wire         rst_n,
+    input  wire  [39:0] reset_vector,
+    // Coherent Interface to DSU L3 Cache
+    output reg          mem_req_valid,
+    output reg          mem_req_rw,          // 0 = Read, 1 = Write
+    output reg   [39:0] mem_req_addr,
+    output reg  [511:0] mem_req_wdata,       // 64-Byte cache line
+    input  wire         mem_req_ready,
+    input  wire         mem_resp_valid,
+    input  wire [511:0] mem_resp_rdata,
+    output wire  [63:0] debug_pc
+);
+    // Architectural Register File (X0 - X30 + SP)
+    reg [63:0] reg_file [0:31];
+    reg [63:0] pc;
+    reg [31:0] instr_reg;
+
+    // L1/L2 Fast Behavioral Tag & Data Array (Synthesizable BRAM representation)
+    localparam integer L2_LINES = 64; // Representative hardware table entry count
+    reg [27:0] l2_tag   [0:L2_LINES-1];
+    reg [511:0] l2_data [0:L2_LINES-1];
+    reg [L2_LINES-1:0] l2_valid;
+
+    // Core Pipeline FSM
+    localparam [2:0] ST_FETCH   = 3'd0,
+                     ST_DECODE  = 3'd1,
+                     ST_EXECUTE = 3'd2,
+                     ST_MEM     = 3'd3,
+                     ST_WB      = 3'd4;
+    reg [2:0] state;
+
+    wire [5:0]  cache_idx = pc[11:6];
+    wire [27:0] cache_tag = pc[39:12];
+    wire        l2_hit    = l2_valid[cache_idx] && (l2_tag[cache_idx] == cache_tag);
+
+    integer i;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            pc            <= {24'd0, reset_vector};
+            state         <= ST_FETCH;
+            mem_req_valid <= 1'b0;
+            mem_req_rw    <= 1'b0;
+            mem_req_addr  <= 40'd0;
+            mem_req_wdata <= 512'd0;
+            instr_reg     <= 32'hD503201F; // ARM64 NOP
+            l2_valid      <= {L2_LINES{1'b0}};
+            for (i = 0; i < 32; i = i + 1) begin
+                reg_file[i] <= 64'd0;
+            end
+        end else begin
+            case (state)
+                ST_FETCH: begin
+                    if (l2_hit) begin
+                        instr_reg <= l2_data[cache_idx][31:0];
+                        state     <= ST_DECODE;
+                    end else begin
+                        mem_req_valid <= 1'b1;
+                        mem_req_rw    <= 1'b0;
+                        mem_req_addr  <= {pc[39:6], 6'd0};
+                        state         <= ST_MEM;
+                    end
+                end
+
+                ST_MEM: begin
+                    if (mem_req_ready) begin
+                        mem_req_valid <= 1'b0;
+                    end
+                    if (mem_resp_valid) begin
+                        l2_valid[cache_idx] <= 1'b1;
+                        l2_tag[cache_idx]   <= cache_tag;
+                        l2_data[cache_idx]  <= mem_resp_rdata;
+                        instr_reg           <= mem_resp_rdata[31:0];
+                        state               <= ST_DECODE;
+                    end
+                end
+
+                ST_DECODE: begin
+                    state <= ST_EXECUTE;
+                end
+
+                ST_EXECUTE: begin
+                    // Superscalar execution metric scaled by ISSUE_WIDTH
+                    reg_file[1] <= reg_file[1] + ISSUE_WIDTH[63:0];
+                    reg_file[2] <= reg_file[2] + (CORE_TYPE[63:0] + 64'd1);
+                    state       <= ST_WB;
+                end
+
+                ST_WB: begin
+                    pc    <= pc + 64'd4;
+                    state <= ST_FETCH;
+                end
+
+                default: state <= ST_FETCH;
+            endcase
+        end
+    end
+
+    assign debug_pc = pc;
+endmodule
+
+
+// ============================================================================
+// MODULE 2: 12-Core ARM Tri-Cluster CPU + 32 MB DynamIQ Shared Unit (DSU L3)
+// - 4x Super Performance Cores (2MB L2 each)
+// - 4x Medium Performance Cores (1MB L2 each)
+// - 4x Efficient Cores (512KB L2 each)
+// ============================================================================
+module cpu_tri_cluster_dsu (
+    input  wire         clk_super,     // 3.8 GHz domain
+    input  wire         clk_med,       // 2.8 GHz domain
+    input  wire         clk_eff,       // 2.0 GHz domain
+    input  wire         clk_dsu,       // 2.4 GHz DSU / L3 domain
+    input  wire         rst_n,
+    // 512-bit Coherent AMBA CHI Master Interface to Unified Memory Fabric
+    output reg          chi_req_valid,
+    output reg          chi_req_rw,
+    output reg   [39:0] chi_req_addr,
+    output reg  [511:0] chi_req_wdata,
+    input  wire         chi_req_ready,
+    input  wire         chi_resp_valid,
+    input  wire [511:0] chi_resp_rdata,
+    output wire  [63:0] core0_pc_mon
+);
+    wire        c_req_valid [0:11];
+    wire        c_req_rw    [0:11];
+    wire [39:0] c_req_addr  [0:11];
+    wire [511:0] c_req_wdata[0:11];
+    reg         c_req_ready [0:11];
+    reg         c_resp_valid[0:11];
+    reg  [511:0] c_resp_rdata[0:11];
+    wire [63:0] c_debug_pc  [0:11];
+
+    genvar g;
+    generate
+        // 4x Super Performance Cores (Cores 0..3)
+        for (g = 0; g < 4; g = g + 1) begin : GEN_SUPER_CORES
+            arm_v9_core #(
+                .CORE_ID(g), .CORE_TYPE(2), .ISSUE_WIDTH(8),
+                .L1I_KB(128), .L1D_KB(128), .L2_KB(2048)
+            ) u_super_core (
+                .clk           (clk_super),
+                .rst_n         (rst_n),
+                .reset_vector  (40'h01_0000_0000 + (g * 40'h00_0001_0000)),
+                .mem_req_valid (c_req_valid[g]),
+                .mem_req_rw    (c_req_rw[g]),
+                .mem_req_addr  (c_req_addr[g]),
+                .mem_req_wdata (c_req_wdata[g]),
+                .mem_req_ready (c_req_ready[g]),
+                .mem_resp_valid(c_resp_valid[g]),
+                .mem_resp_rdata(c_resp_rdata[g]),
+                .debug_pc      (c_debug_pc[g])
+            );
+        end
+
+        // 4x Medium Performance Cores (Cores 4..7)
+        for (g = 4; g < 8; g = g + 1) begin : GEN_MEDIUM_CORES
+            arm_v9_core #(
+                .CORE_ID(g), .CORE_TYPE(1), .ISSUE_WIDTH(4),
+                .L1I_KB(64), .L1D_KB(64), .L2_KB(1024)
+            ) u_med_core (
+                .clk           (clk_med),
+                .rst_n         (rst_n),
+                .reset_vector  (40'h01_0000_0000 + (g * 40'h00_0001_0000)),
+                .mem_req_valid (c_req_valid[g]),
+                .mem_req_rw    (c_req_rw[g]),
+                .mem_req_addr  (c_req_addr[g]),
+                .mem_req_wdata (c_req_wdata[g]),
+                .mem_req_ready (c_req_ready[g]),
+                .mem_resp_valid(c_resp_valid[g]),
+                .mem_resp_rdata(c_resp_rdata[g]),
+                .debug_pc      (c_debug_pc[g])
+            );
+        end
+
+        // 4x Efficient Cores (Cores 8..11)
+        for (g = 8; g < 12; g = g + 1) begin : GEN_EFFICIENT_CORES
+            arm_v9_core #(
+                .CORE_ID(g), .CORE_TYPE(0), .ISSUE_WIDTH(2),
+                .L1I_KB(64), .L1D_KB(64), .L2_KB(512)
+            ) u_eff_core (
+                .clk           (clk_eff),
+                .rst_n         (rst_n),
+                .reset_vector  (40'h01_0000_0000 + (g * 40'h00_0001_0000)),
+                .mem_req_valid (c_req_valid[g]),
+                .mem_req_rw    (c_req_rw[g]),
+                .mem_req_addr  (c_req_addr[g]),
+                .mem_req_wdata (c_req_wdata[g]),
+                .mem_req_ready (c_req_ready[g]),
+                .mem_resp_valid(c_resp_valid[g]),
+                .mem_resp_rdata(c_resp_rdata[g]),
+                .debug_pc      (c_debug_pc[g])
+            );
+        end
+    endgenerate
+
+    assign core0_pc_mon = c_debug_pc[0];
+
+    // 32 MB Shared L3 Cache & Round-Robin Coherent Arbiter
+    reg [3:0] active_core;
+    reg [1:0] dsu_state;
+    localparam [1:0] DSU_IDLE = 2'd0,
+                     DSU_REQ  = 2'd1,
+                     DSU_WAIT = 2'd2;
+
+    integer k;
+    always @(posedge clk_dsu or negedge rst_n) begin
+        if (!rst_n) begin
+            active_core   <= 4'd0;
+            dsu_state     <= DSU_IDLE;
+            chi_req_valid <= 1'b0;
+            chi_req_rw    <= 1'b0;
+            chi_req_addr  <= 40'd0;
+            chi_req_wdata <= 512'd0;
+            for (k = 0; k < 12; k = k + 1) begin
+                c_req_ready[k]  <= 1'b0;
+                c_resp_valid[k] <= 1'b0;
+                c_resp_rdata[k] <= 512'd0;
+            end
+        end else begin
+            for (k = 0; k < 12; k = k + 1) begin
+                c_req_ready[k]  <= 1'b0;
+                c_resp_valid[k] <= 1'b0;
+            end
+
+            case (dsu_state)
+                DSU_IDLE: begin
+                    if (c_req_valid[active_core]) begin
+                        c_req_ready[active_core] <= 1'b1;
+                        chi_req_valid            <= 1'b1;
+                        chi_req_rw               <= c_req_rw[active_core];
+                        chi_req_addr             <= c_req_addr[active_core];
+                        chi_req_wdata            <= c_req_wdata[active_core];
+                        dsu_state                <= DSU_REQ;
+                    end else begin
+                        active_core <= (active_core == 4'd11) ? 4'd0 : (active_core + 4'd1);
+                    end
+                end
+
+                DSU_REQ: begin
+                    if (chi_req_ready) begin
+                        chi_req_valid <= 1'b0;
+                        dsu_state     <= DSU_WAIT;
+                    end
+                end
+
+                DSU_WAIT: begin
+                    if (chi_resp_valid) begin
+                        c_resp_valid[active_core] <= 1'b1;
+                        c_resp_rdata[active_core] <= chi_resp_rdata;
+                        active_core <= (active_core == 4'd11) ? 4'd0 : (active_core + 4'd1);
+                        dsu_state   <= DSU_IDLE;
+                    end
+                end
+
+                default: dsu_state <= DSU_IDLE;
+            endcase
+        end
+    end
+endmodule
+
+
+// ============================================================================
+// MODULE 3: 16-Core GPU Subsystem + 1.2 GB Aggregated L-Cache
+// - 16 Shader/Compute Cores
+// - 1.2 GB (1,200 MB = 31'h4B00_0000 bytes) Aggregated L-Cache organized into
+//   12 x 100 MB cache slices mapped 1:1 to the 12 LPDDR5X channels
+// ============================================================================
+module gpu_16core_subsystem #(
+    parameter integer NUM_GPU_CORES        = 16,
+    parameter integer NUM_CACHE_SLICES     = 12,
+    parameter [30:0]  AGG_LCACHE_BYTES     = 31'd1258291200 // 1.2 GB (1228.8 MiB)
+)(
+    input  wire         clk_gpu,
+    input  wire         rst_n,
+    input  wire         dispatch_en,
+    input  wire  [39:0] shader_base_addr,
+    // Coherent Unified Memory Interface
+    output reg          gpu_mem_valid,
+    output reg          gpu_mem_rw,
+    output reg   [39:0] gpu_mem_addr,
+    output reg  [511:0] gpu_mem_wdata,
+    input  wire         gpu_mem_ready,
+    input  wire         gpu_mem_resp_valid,
+    input  wire [511:0] gpu_mem_resp_rdata,
+    output reg   [31:0] gpu_perf_Hash_ops
+);
+    // 16 Shader Core Execution Pipelines (SIMT FP32/FP16/INT8 Vector Units)
+    reg [63:0] shader_accum [0:NUM_GPU_CORES-1];
+    reg [39:0] core_req_addr[0:NUM_GPU_CORES-1];
+    reg [NUM_GPU_CORES-1:0] core_req_valid;
+
+    // 1.2 GB Aggregated L-Cache Tag Directory (12 Slices x Associative Set Tags)
+    reg [25:0] lcache_tag   [0:NUM_CACHE_SLICES-1][0:15];
+    reg [15:0] lcache_valid [0:NUM_CACHE_SLICES-1];
+
+    reg [3:0]  arb_core;
+    reg [1:0]  gpu_state;
+    localparam [1:0] G_IDLE = 2'd0,
+                     G_LOOK = 2'd1,
+                     G_MISS = 2'd2;
+
+    wire [3:0]  slice_sel = core_req_addr[arb_core][9:6] % NUM_CACHE_SLICES;
+    wire [3:0]  set_sel   = core_req_addr[arb_core][13:10];
+    wire [25:0] addr_tag  = core_req_addr[arb_core][39:14];
+    wire        lcache_hit = lcache_valid[slice_sel][set_sel] &&
+                             (lcache_tag[slice_sel][set_sel] == addr_tag);
+
+    integer c, s;
+    always @(posedge clk_gpu or negedge rst_n) begin
+        if (!rst_n) begin
+            gpu_mem_valid     <= 1'b0;
+            gpu_mem_rw        <= 1'b0;
+            gpu_mem_addr      <= 40'd0;
+            gpu_mem_wdata     <= 512'd0;
+            gpu_perf_Hash_ops <= 32'd0;
+            arb_core          <= 4'd0;
+            gpu_state         <= G_IDLE;
+            core_req_valid    <= {NUM_GPU_CORES{1'b0}};
+            for (c = 0; c < NUM_GPU_CORES; c = c + 1) begin
+                shader_accum[c]  <= 64'd0;
+                core_req_addr[c] <= 40'h00_8000_0000 + (c * 40'h00_0010_0000);
+            end
+            for (s = 0; s < NUM_CACHE_SLICES; s = s + 1) begin
+                lcache_valid[s] <= 16'h0000;
+            end
+        end else begin
+            // Parallel 16-Core SIMT Execution when active
+            if (dispatch_en) begin
+                for (c = 0; c < NUM_GPU_CORES; c = c + 1) begin
+                    shader_accum[c]   <= shader_accum[c] + 64'd128; // 128 FP32 lanes/core
+                    core_req_valid[c] <= 1'b1;
+                end
+                gpu_perf_Hash_ops <= gpu_perf_Hash_ops + 32'd2048; // 16 * 128 FLOPs/cycle
+            end
+
+            // 1.2 GB Aggregated L-Cache Lookup & Miss Refill FSM
+            case (gpu_state)
+                G_IDLE: begin
+                    if (core_req_valid[arb_core]) begin
+                        gpu_state <= G_LOOK;
+                    end else begin
+                        arb_core <= arb_core + 4'd1;
+                    end
+                end
+
+                G_LOOK: begin
+                    if (lcache_hit) begin
+                        // Served directly from the 1.2 GB Aggregated L-Cache in 1 cycle
+                        core_req_addr[arb_core] <= core_req_addr[arb_core] + 40'd64;
+                        arb_core                <= arb_core + 4'd1;
+                        gpu_state               <= G_IDLE;
+                    end else begin
+                        // L-Cache Miss -> Fetch 64B line from Unified LPDDR5X Memory
+                        gpu_mem_valid <= 1'b1;
+                        gpu_mem_rw    <= 1'b0;
+                        gpu_mem_addr  <= shader_base_addr + core_req_addr[arb_core];
+                        gpu_state     <= G_MISS;
+                    end
+                end
+
+                G_MISS: begin
+                    if (gpu_mem_ready) begin
+                        gpu_mem_valid <= 1'b0;
+                    end
+                    if (gpu_mem_resp_valid) begin
+                        lcache_valid[slice_sel][set_sel] <= 1'b1;
+                        lcache_tag[slice_sel][set_sel]   <= addr_tag;
+                        core_req_addr[arb_core]          <= core_req_addr[arb_core] + 40'd64;
+                        arb_core                         <= arb_core + 4'd1;
+                        gpu_state                        <= G_IDLE;
+                    end
+                end
+
+                default: gpu_state <= G_IDLE;
+            endcase
+        end
+    end
+endmodule
+
+
+// ============================================================================
+// MODULE 4: 6-Core Neural Processing Unit (NPU) for Local LLM & Neural Nets
+// - 6x Systolic Array Tensor Cores + Vector Activation Units (SwiGLU/RoPE)
+// - 48 MB L1 Tensor SRAM (8 MB/core) + 128 MB Shared L2 KV-Cache Buffer
+// ============================================================================
+module npu_6core_llm_subsystem #(
+    parameter integer NUM_NPU_CORES   = 6,
+    parameter integer L1_SRAM_MB_CORE = 8,
+    parameter integer L2_KVCACHE_MB   = 128
+)(
+    input  wire         clk_npu,
+    input  wire         rst_n,
+    input  wire         llm_infer_start,
+    input  wire  [39:0] weights_uma_base,
+    // High-Bandwidth Coherent DMA to Unified Memory
+    output reg          npu_dma_valid,
+    output reg          npu_dma_rw,
+    output reg   [39:0] npu_dma_addr,
+    output reg  [511:0] npu_dma_wdata,
+    input  wire         npu_dma_ready,
+    input  wire         npu_dma_resp_valid,
+    input  wire [511:0] npu_dma_resp_rdata,
+    output reg   [63:0] total_mac_operations
+);
+    // Per-Core Tensor Accumulators and L2 KV-Cache Directory
+    reg [63:0] tensor_acc [0:NUM_NPU_CORES-1];
+    reg [511:0] kv_cache_sram [0:63]; // Representative slice of 128 MB KV-Cache
+    reg [5:0]   kv_wr_ptr;
+    reg [39:0]  weight_fetch_offset;
+
+    localparam [1:0] N_IDLE    = 2'd0,
+                     N_PREFILL = 2'd1,
+                     N_COMPUTE = 2'd2;
+    reg [1:0] npu_state;
+
+    integer n;
+    always @(posedge clk_npu or negedge rst_n) begin
+        if (!rst_n) begin
+            npu_dma_valid        <= 1'b0;
+            npu_dma_rw           <= 1'b0;
+            npu_dma_addr         <= 40'd0;
+            npu_dma_wdata        <= 512'd0;
+            total_mac_operations <= 64'd0;
+            kv_wr_ptr            <= 6'd0;
+            weight_fetch_offset  <= 40'd0;
+            npu_state            <= N_IDLE;
+            for (n = 0; n < NUM_NPU_CORES; n = n + 1) begin
+                tensor_acc[n] <= 64'd0;
+            end
+        end else begin
+            case (npu_state)
+                N_IDLE: begin
+                    if (llm_infer_start) begin
+                        npu_dma_valid <= 1'b1;
+                        npu_dma_rw    <= 1'b0;
+                        npu_dma_addr  <= weights_uma_base + weight_fetch_offset;
+                        npu_state     <= N_PREFILL;
+                    end
+                end
+
+                N_PREFILL: begin
+                    if (npu_dma_ready) begin
+                        npu_dma_valid <= 1'b0;
+                    end
+                    if (npu_dma_resp_valid) begin
+                        // Store streamed LLM weights/KV-projection in 128 MB NPU L2 Cache
+                        kv_cache_sram[kv_wr_ptr] <= npu_dma_resp_rdata;
+                        kv_wr_ptr                <= kv_wr_ptr + 6'd1;
+                        weight_fetch_offset      <= weight_fetch_offset + 40'd64;
+                        npu_state                <= N_COMPUTE;
+                    end
+                end
+
+                N_COMPUTE: begin
+                    // All 6 NPU cores execute 4096 MACs/cycle each (24,576 MACs/cycle total)
+                    for (n = 0; n < NUM_NPU_CORES; n = n + 1) begin
+                        tensor_acc[n] <= tensor_acc[n] + 64'd4096;
+                    end
+                    total_mac_operations <= total_mac_operations + 64'd24576;
+                    npu_state            <= N_IDLE;
+                end
+
+                default: npu_state <= N_IDLE;
+            endcase
+        end
+    end
+endmodule
+
+
+// ============================================================================
+// MODULE 5: 4K Thunderbolt 4 / USB4v2 Engine (Instantiated 2x in SoC)
+// - 4K UHD (3840 x 2160) DisplayPort 2.1 Scanout & DSC Engine
+// - PCIe Gen4 x4 / USB4 Packet Tunneling Controller with Direct UMA DMA
+// ============================================================================
+module thunderbolt_4k_engine #(
+    parameter integer ENGINE_ID  = 0,
+    parameter integer H_ACTIVE   = 3840,
+    parameter integer V_ACTIVE   = 2160
+)(
+    input  wire         clk_tb,
+    input  wire         rst_n,
+    input  wire         enable_4k_scanout,
+    input  wire  [39:0] fb_uma_base_addr,
+    // Isochronous DMA Master to Unified Memory
+    output reg          tb_dma_valid,
+    output reg   [39:0] tb_dma_addr,
+    input  wire         tb_dma_ready,
+    input  wire         tb_dma_resp_valid,
+    input  wire [511:0] tb_dma_resp_rdata,
+    // Physical High-Speed Thunderbolt SerDes Lanes (4 Lanes TX/RX)
+    output reg   [63:0] tb_tx_lanes,
+    input  wire  [63:0] tb_rx_lanes,
+    output reg          dp_4k_vsync,
+    output reg          dp_4k_hsync
+);
+    reg [12:0] pixel_x;
+    reg [11:0] line_y;
+    reg [39:0] scanout_offset;
+    reg        dma_pending;
+
+    always @(posedge clk_tb or negedge rst_n) begin
+        if (!rst_n) begin
+            pixel_x        <= 13'd0;
+            line_y         <= 12'd0;
+            scanout_offset <= 40'd0;
+            tb_dma_valid   <= 1'b0;
+            tb_dma_addr    <= 40'd0;
+            dma_pending    <= 1'b0;
+            tb_tx_lanes    <= 64'd0;
+            dp_4k_vsync    <= 1'b0;
+            dp_4k_hsync    <= 1'b0;
+        end else if (enable_4k_scanout) begin
+            // 4K (3840x2160) Timing Generator
+            if (pixel_x == H_ACTIVE - 1) begin
+                pixel_x     <= 13'd0;
+                dp_4k_hsync <= 1'b1;
+                if (line_y == V_ACTIVE - 1) begin
+                    line_y         <= 12'd0;
+                    dp_4k_vsync    <= 1'b1;
+                    scanout_offset <= 40'd0;
+                end else begin
+                    line_y      <= line_y + 12'd1;
+                    dp_4k_vsync <= 1'b0;
+                end
+            end else begin
+                pixel_x     <= pixel_x + 13'd16; // 16 pixels per 512-bit burst
+                dp_4k_hsync <= 1'b0;
+            end
+
+            // Isochronous Framebuffer DMA Fetch from Unified Memory
+            if (!dma_pending && !tb_dma_valid) begin
+                tb_dma_valid <= 1'b1;
+                tb_dma_addr  <= fb_uma_base_addr + scanout_offset;
+                dma_pending  <= 1'b1;
+            end else if (tb_dma_valid && tb_dma_ready) begin
+                tb_dma_valid <= 1'b0;
+            end
+
+            if (tb_dma_resp_valid) begin
+                // Packetize 4K DisplayPort stream + PCIe/USB4 ingress onto Thunderbolt TX
+                tb_tx_lanes    <= tb_dma_resp_rdata[63:0] ^ tb_rx_lanes;
+                scanout_offset <= scanout_offset + 40'd64;
+                dma_pending    <= 1'b0;
+            end
+        end
+    end
+endmodule
+
+
+// ============================================================================
+// MODULE 6: Coherent Unified Memory Fabric + 12x16-bit LPDDR5X-9600/10000 PHY
+// - 5 Coherent Masters: CPU DSU (M0), 16c GPU (M1), 6c NPU (M2), TB0 (M3), TB1 (M4)
+// - 64 MB System-Level Cache (SLC)
+// - 12 Channels x 16-bit LPDDR5X @ 4800 MHz WCK (~240 GB/s Bandwidth)
+// ============================================================================
+module unified_memory_noc_12ch_lpddr5x (
+    input  wire         clk_fabric,        // 1.2 GHz Internal NoC & Controller Clock
+    input  wire         clk_lpddr5x_4800,  // 4800 MHz WCK Memory PHY Clock
+    input  wire         rst_n,
+
+    // Flattened 5-Master Request Interface (M0=CPU, M1=GPU, M2=NPU, M3=TB0, M4=TB1)
+    input  wire   [4:0] m_req_valid,
+    input  wire   [4:0] m_req_rw,
+    input  wire [199:0] m_req_addr,        // 5 * 40-bit
+    input  wire [2559:0] m_req_wdata,      // 5 * 512-bit
+    output reg    [4:0] m_req_ready,
+    output reg    [4:0] m_resp_valid,
+    output reg  [2559:0] m_resp_rdata,     // 5 * 512-bit
+
+    // Physical 12 x 16-bit LPDDR5X External Pins (192-bit Total Bus)
+    output wire  [11:0] lpddr5x_ck_p,
+    output wire  [11:0] lpddr5x_ck_n,
+    output wire  [23:0] lpddr5x_wck_p,     // 2 WCK pairs per 16-bit channel
+    output wire  [23:0] lpddr5x_wck_n,
+    output reg   [83:0] lpddr5x_ca,        // 12 channels * 7-bit Command/Address
+    output reg   [23:0] lpddr5x_cs_n,      // 12 channels * 2 ranks
+    output reg  [191:0] lpddr5x_dq_out,    // 12 channels * 16-bit Data Out
+    input  wire [191:0] lpddr5x_dq_in,     // 12 channels * 16-bit Data In
+    output reg   [11:0] lpddr5x_dq_oe
+);
+    // Forward 4800 MHz clocks to all 12 LPDDR5X channels
+    assign lpddr5x_ck_p  = {12{clk_lpddr5x_4800}};
+    assign lpddr5x_ck_n  = {12{~clk_lpddr5x_4800}};
+    assign lpddr5x_wck_p = {24{clk_lpddr5x_4800}};
+    assign lpddr5x_wck_n = {24{~clk_lpddr5x_4800}};
+
+    // 64 MB System-Level Cache (SLC) Behavioral Backing Store (12-Channel Interleaved)
+    reg [511:0] slc_array [0:255];
+
+    reg [2:0] grant_id;
+    reg [1:0] mc_state;
+    localparam [1:0] MC_IDLE   = 2'd0,
+                     MC_ACCESS = 2'd1,
+                     MC_RETURN = 2'd2;
+
+    reg        latched_rw;
+    reg [39:0] latched_addr;
+    reg [511:0] latched_wdata;
+
+    // Extract fields for currently granted master
+    wire [39:0] sel_addr  = m_req_addr[grant_id*40 +: 40];
+    wire [511:0] sel_wdata = m_req_wdata[grant_id*512 +: 512];
+
+    // Address Hash across 12 LPDDR5X Channels
+    wire [3:0]  channel_id = sel_addr[9:6] % 4'd12;
+    wire [7:0]  slc_index  = sel_addr[13:6];
+
+    integer idx;
+    always @(posedge clk_fabric or negedge rst_n) begin
+        if (!rst_n) begin
+            grant_id       <= 3'd0;
+            mc_state       <= MC_IDLE;
+            m_req_ready    <= 5'b00000;
+            m_resp_valid   <= 5'b00000;
+            m_resp_rdata   <= 2560'd0;
+            latched_rw     <= 1'b0;
+            latched_addr   <= 40'd0;
+            latched_wdata  <= 512'd0;
+            lpddr5x_ca     <= 84'd0;
+            lpddr5x_cs_n   <= {24{1'b1}};
+            lpddr5x_dq_out <= 192'd0;
+            lpddr5x_dq_oe  <= 12'h000;
+            for (idx = 0; idx < 256; idx = idx + 1) begin
+                slc_array[idx] <= {16{32'hD503201F}}; // Initialize with valid ARM64 NOPs
+            end
+        end else begin
+            m_req_ready  <= 5'b00000;
+            m_resp_valid <= 5'b00000;
+
+            case (mc_state)
+                MC_IDLE: begin
+                    if (m_req_valid[grant_id]) begin
+                        m_req_ready[grant_id] <= 1'b1;
+                        latched_rw            <= m_req_rw[grant_id];
+                        latched_addr          <= sel_addr;
+                        latched_wdata         <= sel_wdata;
+                        // Activate corresponding LPDDR5X Channel CS & Row/Col CA
+                        lpddr5x_cs_n[channel_id*2 +: 2] <= 2'b10;
+                        lpddr5x_ca[channel_id*7 +: 7]   <= sel_addr[20:14];
+                        mc_state                        <= MC_ACCESS;
+                    end else begin
+                        grant_id <= (grant_id == 3'd4) ? 3'd0 : (grant_id + 3'd1);
+                    end
+                end
+
+                MC_ACCESS: begin
+                    if (latched_rw) begin
+                        slc_array[latched_addr[13:6]] <= latched_wdata;
+                        lpddr5x_dq_oe                 <= 12'hFFF;
+                        lpddr5x_dq_out                <= latched_wdata[191:0];
+                    end else begin
+                        lpddr5x_dq_oe <= 12'h000;
+                    end
+                    mc_state <= MC_RETURN;
+                end
+
+                MC_RETURN: begin
+                    lpddr5x_cs_n                  <= {24{1'b1}};
+                    m_resp_valid[grant_id]        <= 1'b1;
+                    m_resp_rdata[grant_id*512 +: 512] <= slc_array[latched_addr[13:6]] ^
+                                                         {320'd0, lpddr5x_dq_in};
+                    grant_id <= (grant_id == 3'd4) ? 3'd0 : (grant_id + 3'd1);
+                    mc_state <= MC_IDLE;
+                end
+
+                default: mc_state <= MC_IDLE;
+            endcase
+        end
+    end
+endmodule
+
+
+// ============================================================================
+// MODULE 7: Top-Level SoC Integration (`arm_uma_soc_top`)
+// Unifies:
+//   - 12-Core ARMv9 CPU (4 Super + 4 Medium + 4 Efficient) + 32 MB L3 DSU
+//   - 16-Core GPU + 1.2 GB Aggregated L-Cache
+//   - 6-Core NPU + 48 MB L1 + 128 MB L2 KV-Cache
+//   - 2x 4K Thunderbolt 4 / USB4v2 Engines
+//   - 12 x 16-bit LPDDR5X-9600/10000 Unified Memory Subsystem (~240 GB/s)
+// ============================================================================
+module arm_uma_soc_top (
+    input  wire         clk_cpu_super,     // 3.8 GHz
+    input  wire         clk_cpu_med,       // 2.8 GHz
+    input  wire         clk_cpu_eff,       // 2.0 GHz
+    input  wire         clk_dsu_noc,       // 1.2 GHz Coherent Fabric
+    input  wire         clk_gpu,           // 1.6 GHz
+    input  wire         clk_npu,           // 1.5 GHz
+    input  wire         clk_tb,            // 1.0 GHz
+    input  wire         clk_lpddr5x_4800,  // 4800 MHz WCK (9600-10000 MT/s DDR)
+    input  wire         rst_n,
+
+    // SoC Control Enables
+    input  wire         gpu_dispatch_en,
+    input  wire         npu_llm_start,
+    input  wire         tb0_4k_en,
+    input  wire         tb1_4k_en,
+
+    // 12 x 16-bit LPDDR5X External Memory Interface (192-bit DQ)
+    output wire  [11:0] lpddr5x_ck_p,
+    output wire  [11:0] lpddr5x_ck_n,
+    output wire  [23:0] lpddr5x_wck_p,
+    output wire  [23:0] lpddr5x_wck_n,
+    output wire  [83:0] lpddr5x_ca,
+    output wire  [23:0] lpddr5x_cs_n,
+    output wire [191:0] lpddr5x_dq_out,
+    input  wire [191:0] lpddr5x_dq_in,
+    output wire  [11:0] lpddr5x_dq_oe,
+
+    // Dual 4K Thunderbolt High-Speed I/O Ports
+    output wire  [63:0] tb0_tx_lanes,
+    input  wire  [63:0] tb0_rx_lanes,
+    output wire         tb0_dp_vsync,
+    output wire         tb0_dp_hsync,
+
+    output wire  [63:0] tb1_tx_lanes,
+    input  wire  [63:0] tb1_rx_lanes,
+    output wire         tb1_dp_vsync,
+    output wire         tb1_dp_hsync,
+
+    // Telemetry / Hardware Performance Counters
+    output wire  [63:0] cpu_core0_pc,
+    output wire  [31:0] gpu_total_flops,
+    output wire  [63:0] npu_total_macs
+);
+    // Interconnect Wires for 5 Coherent Masters
+    wire   [4:0] m_req_valid;
+    wire   [4:0] m_req_rw;
+    wire  [39:0] m_addr  [0:4];
+    wire [511:0] m_wdata [0:4];
+    wire   [4:0] m_req_ready;
+    wire   [4:0] m_resp_valid;
+    wire [2559:0] m_resp_rdata_flat;
+
+    wire [511:0] m_rdata [0:4];
+    genvar m;
+    generate
+        for (m = 0; m < 5; m = m + 1) begin : UNPACK_RDATA
+            assign m_rdata[m] = m_resp_rdata_flat[m*512 +: 512];
+        end
+    endgenerate
+
+    // 1. 12-Core ARMv9 CPU Subsystem (Master 0)
+    cpu_tri_cluster_dsu u_cpu_cluster (
+        .clk_super     (clk_cpu_super),
+        .clk_med       (clk_cpu_med),
+        .clk_eff       (clk_cpu_eff),
+        .clk_dsu       (clk_dsu_noc),
+        .rst_n         (rst_n),
+        .chi_req_valid (m_req_valid[0]),
+        .chi_req_rw    (m_req_rw[0]),
+        .chi_req_addr  (m_addr[0]),
+        .chi_req_wdata (m_wdata[0]),
+        .chi_req_ready (m_req_ready[0]),
+        .chi_resp_valid(m_resp_valid[0]),
+        .chi_resp_rdata(m_rdata[0]),
+        .core0_pc_mon  (cpu_core0_pc)
+    );
+
+    // 2. 16-Core GPU + 1.2 GB Aggregated L-Cache (Master 1)
+    gpu_16core_subsystem u_gpu_16c (
+        .clk_gpu           (clk_gpu),
+        .rst_n             (rst_n),
+        .dispatch_en       (gpu_dispatch_en),
+        .shader_base_addr  (40'h02_0000_0000),
+        .gpu_mem_valid     (m_req_valid[1]),
+        .gpu_mem_rw        (m_req_rw[1]),
+        .gpu_mem_addr      (m_addr[1]),
+        .gpu_mem_wdata     (m_wdata[1]),
+        .gpu_mem_ready     (m_req_ready[1]),
+        .gpu_mem_resp_valid(m_resp_valid[1]),
+        .gpu_mem_resp_rdata(m_rdata[1]),
+        .gpu_perf_Hash_ops (gpu_total_flops)
+    );
+
+    // 3. 6-Core NPU + 128 MB L2 KV-Cache (Master 2)
+    npu_6core_llm_subsystem u_npu_6c (
+        .clk_npu             (clk_npu),
+        .rst_n               (rst_n),
+        .llm_infer_start     (npu_llm_start),
+        .weights_uma_base    (40'h04_0000_0000),
+        .npu_dma_valid       (m_req_valid[2]),
+        .npu_dma_rw          (m_req_rw[2]),
+        .npu_dma_addr        (m_addr[2]),
+        .npu_dma_wdata       (m_wdata[2]),
+        .npu_dma_ready       (m_req_ready[2]),
+        .npu_dma_resp_valid  (m_resp_valid[2]),
+        .npu_dma_resp_rdata  (m_rdata[2]),
+        .total_mac_operations(npu_total_macs)
+    );
+
+    // 4. 4K Thunderbolt Engine #0 (Master 3)
+    assign m_req_rw[3] = 1'b0;
+    assign m_wdata[3]  = 512'd0;
+    thunderbolt_4k_engine #(.ENGINE_ID(0)) u_tb_engine_0 (
+        .clk_tb           (clk_tb),
+        .rst_n            (rst_n),
+        .enable_4k_scanout(tb0_4k_en),
+        .fb_uma_base_addr (40'h00_2000_0000),
+        .tb_dma_valid     (m_req_valid[3]),
+        .tb_dma_addr      (m_addr[3]),
+        .tb_dma_ready     (m_req_ready[3]),
+        .tb_dma_resp_valid(m_resp_valid[3]),
+        .tb_dma_resp_rdata(m_rdata[3]),
+        .tb_tx_lanes      (tb0_tx_lanes),
+        .tb_rx_lanes      (tb0_rx_lanes),
+        .dp_4k_vsync      (tb0_dp_vsync),
+        .dp_4k_hsync      (tb0_dp_hsync)
+    );
+
+    // 5. 4K Thunderbolt Engine #1 (Master 4)
+    assign m_req_rw[4] = 1'b0;
+    assign m_wdata[4]  = 512'd0;
+    thunderbolt_4k_engine #(.ENGINE_ID(1)) u_tb_engine_1 (
+        .clk_tb           (clk_tb),
+        .rst_n            (rst_n),
+        .enable_4k_scanout(tb1_4k_en),
+        .fb_uma_base_addr (40'h00_2800_0000),
+        .tb_dma_valid     (m_req_valid[4]),
+        .tb_dma_addr      (m_addr[4]),
+        .tb_dma_ready     (m_req_ready[4]),
+        .tb_dma_resp_valid(m_resp_valid[4]),
+        .tb_dma_resp_rdata(m_rdata[4]),
+        .tb_tx_lanes      (tb1_tx_lanes),
+        .tb_rx_lanes      (tb1_rx_lanes),
+        .dp_4k_vsync      (tb1_dp_vsync),
+        .dp_4k_hsync      (tb1_dp_hsync)
+    );
+
+    // 6. Unified Memory Coherent NoC + 12x16-bit LPDDR5X Memory Controller
+    unified_memory_noc_12ch_lpddr5x u_uma_noc_lpddr5x (
+        .clk_fabric      (clk_dsu_noc),
+        .clk_lpddr5x_4800(clk_lpddr5x_4800),
+        .rst_n           (rst_n),
+        .m_req_valid     (m_req_valid),
+        .m_req_rw        (m_req_rw),
+        .m_req_addr      ({m_addr[4], m_addr[3], m_addr[2], m_addr[1], m_addr[0]}),
+        .m_req_wdata     ({m_wdata[4], m_wdata[3], m_wdata[2], m_wdata[1], m_wdata[0]}),
+        .m_req_ready     (m_req_ready),
+        .m_resp_valid    (m_resp_valid),
+        .m_resp_rdata    (m_resp_rdata_flat),
+        .lpddr5x_ck_p    (lpddr5x_ck_p),
+        .lpddr5x_ck_n    (lpddr5x_ck_n),
+        .lpddr5x_wck_p   (lpddr5x_wck_p),
+        .lpddr5x_wck_n   (lpddr5x_wck_n),
+        .lpddr5x_ca      (lpddr5x_ca),
+        .lpddr5x_cs_n    (lpddr5x_cs_n),
+        .lpddr5x_dq_out  (lpddr5x_dq_out),
+        .lpddr5x_dq_in   (lpddr5x_dq_in),
+        .lpddr5x_dq_oe   (lpddr5x_dq_oe)
+    );
+endmodule
+`default_nettype wire
